@@ -307,7 +307,7 @@
   <nav aria-label="Main">
     <button class="pill" id="restart" hidden>Start fresh</button>
     <button class="pill hide-sm" data-ask="work">My work</button>
-    <a class="pill hide-sm" data-link="resume" href="#">Résumé</a>
+    <a class="pill hide-sm" data-link="resume" href="Teddy_Czyzewski_Resume_2026.pdf" download>Résumé</a>
     <a class="pill" href="https://www.linkedin.com/in/tedczyzewski/" target="_blank" rel="noopener">LinkedIn</a>
     <button class="pill solid" data-ask="contact">Let's talk</button>
   </nav>
@@ -579,7 +579,7 @@ const INTENTS = [
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const btn = (label, ask, primary) => `<button class="action${primary ? ' primary' : ''}" data-ask="${ask}">${esc(label)} <span aria-hidden="true">→</span></button>`;
 const link = (label, href, primary) => href && href !== '#'
-  ? `<a class="action${primary ? ' primary' : ''}" href="${esc(href)}" target="_blank" rel="noopener">${esc(label)} <span aria-hidden="true">↗</span></a>`
+  ? `<a class="action${primary ? ' primary' : ''}" href="${esc(href)}" ${/\.pdf$/i.test(href) ? 'download' : 'target="_blank" rel="noopener"'}>${esc(label)} <span aria-hidden="true">${/\.pdf$/i.test(href) ? '↓' : '↗'}</span></a>`
   : `<a class="action${primary ? ' primary' : ''}" href="#" title="Link coming soon">${esc(label)} <span aria-hidden="true">↗</span></a>`;
 
 const initials = n => n.split(/\s+/).filter(Boolean).map(w => w[0]).filter((_, i, a) => i === 0 || i === a.length - 1).join('').toUpperCase();
