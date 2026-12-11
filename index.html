@@ -262,6 +262,11 @@
   .home-cta .actions { justify-content: center; }
   .site-foot { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 24px 0 40px; border-top: 1.5px solid var(--line); font-size: 14px; color: var(--muted); }
 
+  /* AI answers */
+  .ai-note { font-family: var(--mono); font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); display: inline-flex; gap: 6px; align-items: center; }
+  .ai-note::before { content: ""; width: 6px; height: 6px; border-radius: 999px; background: var(--accent); }
+  .body ul.ai-list { margin: 0; padding-left: 20px; display: grid; gap: 6px; color: var(--text-2); }
+
   /* Quotes inside chat answers */
   .quotes { display: grid; gap: 10px; }
   .quote { margin: 0; background: var(--surface); border-radius: 18px; padding: 20px 22px; display: flex; flex-direction: column; gap: 12px; border-left: 3px solid var(--accent); }
@@ -828,6 +833,14 @@ function labelFor(intent) {
 const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
 let busy = false;
 
+/* Conversation memory sent to the AI so follow-ups make sense ("what was your role on it?") */
+const history = [];
+const remember = (role, content) => {
+  content = String(content || '').replace(/\s+/g, ' ').trim().slice(0, 1200);
+  if (content) history.push({ role, content });
+  if (history.length > 24) history.splice(0, history.length - 24);
+};
+
 function enterChat() {
   if (!document.body.classList.contains('chatting')) {
     document.body.classList.add('chatting');
@@ -851,7 +864,10 @@ async function ask(userText, intent) {
   const bot = add(`<div class="who"><span class="dot" aria-hidden="true"></span>${esc(ME.short)}</div><div class="body"><span class="typing" aria-label="Typing"><i></i><i></i><i></i></span></div>`, 'msg-bot');
   u.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'start' });
   await new Promise(r => setTimeout(r, reduceMotion ? 0 : 550 + Math.random() * 350));
-  bot.querySelector('.body').innerHTML = answerFor(intent);
+  const body = bot.querySelector('.body');
+  body.innerHTML = answerFor(intent);
+  remember('user', userText);
+  remember('assistant', body.innerText);
   busy = false;
   document.getElementById('dock-input').focus({ preventScroll: true });
 }
@@ -872,12 +888,69 @@ document.addEventListener('click', e => {
     const v = input.value.trim();
     if (!v) return;
     input.value = ''; form.classList.remove('has-text');
-    ask(v, matchIntent(v));
+    askAI(v);
   });
 });
 
+/* =====================================================================
+   AI ANSWERS — typed questions go to /api/chat (Claude, then Gemini).
+   Buttons and chips stay scripted for instant, rich answers.
+   If the AI is unreachable, the scripted answer is used instead.
+   ===================================================================== */
+function formatAI(text, actions) {
+  const inline = s => esc(s).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+  const blocks = text.split(/\n{2,}/).map(b => {
+    const lines = b.split('\n').map(l => l.trim()).filter(Boolean);
+    if (lines.length && lines.every(l => /^[-•*]\s+/.test(l)))
+      return `<ul class="ai-list">${lines.map(l => `<li>${inline(l.replace(/^[-•*]\s+/, ''))}</li>`).join('')}</ul>`;
+    return lines.map(l => /^[-•*]\s+/.test(l) ? `<ul class="ai-list"><li>${inline(l.replace(/^[-•*]\s+/, ''))}</li></ul>` : `<p>${inline(l)}</p>`).join('');
+  }).join('');
+  const valid = (actions || []).filter(id => id.startsWith('project:') ? PROJECTS.some(p => 'project:' + p.id === id) : ANSWERS[id]);
+  const buttons = valid.length ? `<div class="actions">${valid.map((id, i) => btn(id === 'contact' ? 'Get in touch' : labelFor(id).replace(/^Tell me about “?/, '').replace(/”$/, ''), id, i === 0)).join('')}</div>` : '';
+  return `${blocks}${buttons}<span class="ai-note">AI answer · based on my portfolio</span>`;
+}
+
+async function askAI(userText) {
+  if (busy) return;
+  busy = true;
+  enterChat();
+  const u = add('', 'msg-user'); u.textContent = userText;
+  const bot = add(`<div class="who"><span class="dot" aria-hidden="true"></span>${esc(ME.short)}</div><div class="body"><span class="typing" aria-label="Typing"><i></i><i></i><i></i></span></div>`, 'msg-bot');
+  const body = bot.querySelector('.body');
+  u.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'start' });
+
+  let html = null, plain = '';
+  if (location.protocol.startsWith('http')) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 20000);
+    try {
+      const res = await fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ messages: [...history, { role: 'user', content: userText.slice(0, 600) }] }),
+        signal: ctrl.signal,
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.reply) { html = formatAI(data.reply, data.actions); plain = data.reply; }
+      }
+    } catch (_) { /* network error or timeout → scripted fallback */ }
+    clearTimeout(timer);
+  }
+  if (!html) {
+    await new Promise(r => setTimeout(r, reduceMotion ? 0 : 400));
+    html = answerFor(matchIntent(userText));
+  }
+  body.innerHTML = html;
+  remember('user', userText);
+  remember('assistant', plain || body.innerText);
+  busy = false;
+  document.getElementById('dock-input').focus({ preventScroll: true });
+}
+
 function reset() {
   thread.innerHTML = '';
+  history.length = 0;
   document.body.classList.remove('chatting');
   restartBtn.hidden = true;
   window.scrollTo(0, 0);
