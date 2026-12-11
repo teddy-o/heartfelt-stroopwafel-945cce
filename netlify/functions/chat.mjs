@@ -23,7 +23,9 @@ const MAX_TURNS = 12;          // conversation memory sent to the model
 const MAX_USER_CHARS = 600;
 const MAX_ASSISTANT_CHARS = 1500;
 const MAX_OUTPUT_TOKENS = 600;
-const TIMEOUT_MS = 15000;
+const TIMEOUT_MS = 15000;          // Claude
+const GEMINI_ATTEMPT_MS = 12000;   // per Gemini attempt; the next model gets a fresh timer
+const GEMINI_TOTAL_MS = 24000;     // stop trying Gemini after this
 
 export const SYSTEM_PROMPT = `You are the conversational guide on Teddy Czyzewski's portfolio website. Visitors are mostly recruiters, hiring managers and designers. You answer in Teddy's voice, in the first person ("I"), warm, calm and concise.
 
@@ -126,7 +128,8 @@ const GEMINI_MODELS = [...new Set([GEMINI_MODEL, 'gemini-3.5-flash', 'gemini-2.5
 
 async function geminiOnce(model, messages, signal, withThinking) {
   const generationConfig = { maxOutputTokens: MAX_OUTPUT_TOKENS * 2, temperature: 0.3 };
-  if (withThinking) generationConfig.thinkingConfig = { thinkingLevel: 'low' };
+  // 'minimal' thinking keeps answers fast; if a model rejects it we retry without.
+  if (withThinking) generationConfig.thinkingConfig = { thinkingLevel: 'minimal' };
   const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
     method: 'POST',
     signal,
@@ -151,12 +154,19 @@ async function geminiOnce(model, messages, signal, withThinking) {
   return text;
 }
 
-async function askGemini(messages, signal) {
+async function askGemini(messages) {
   const errors = [];
+  const started = Date.now();
   for (const model of GEMINI_MODELS) {
     for (const withThinking of [true, false]) {
-      try { return await geminiOnce(model, messages, signal, withThinking); }
+      const left = GEMINI_TOTAL_MS - (Date.now() - started);
+      if (left < 3000) throw new Error(errors.concat('out of time').join(' | '));
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), Math.min(GEMINI_ATTEMPT_MS, left));
+      try { const out = await geminiOnce(model, messages, ctrl.signal, withThinking); clearTimeout(timer); return out; }
       catch (err) {
+        clearTimeout(timer);
+        if (err.name === 'AbortError') { errors.push(`Gemini ${model} timed out`); break; } // slow model → try the next one
         errors.push(err.message);
         if (err.status === 401 || err.status === 403 || /API key/i.test(err.message)) throw new Error(errors.join(' | ')); // bad key: no point retrying
         if (err.status === 429) break;                     // this model's quota is used up: try the next model
@@ -186,13 +196,13 @@ export default async (req) => {
 
   const providers = [];
   if (process.env.ANTHROPIC_API_KEY) providers.push(['claude', askClaude]);
-  if (process.env.GEMINI_API_KEY) providers.push(['gemini', askGemini]);
+  if (process.env.GEMINI_API_KEY) providers.push(['gemini', askGemini]); // manages its own timeouts
   if (!providers.length) return json({ error: 'AI not configured' }, 503);
 
   const reasons = [];
   for (const [name, call] of providers) {
     try {
-      const raw = await withTimeout(signal => call(messages, signal));
+      const raw = name === 'gemini' ? await call(messages) : await withTimeout(signal => call(messages, signal));
       const { reply, actions } = cleanReply(raw);
       if (reply) return json({ reply, actions, provider: name });
     } catch (err) {
