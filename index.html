@@ -922,7 +922,7 @@ async function askAI(userText) {
   let html = null, plain = '';
   if (location.protocol.startsWith('http')) {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 20000);
+    const timer = setTimeout(() => ctrl.abort(), 30000);
     try {
       const res = await fetch('/api/chat', {
         method: 'POST',
