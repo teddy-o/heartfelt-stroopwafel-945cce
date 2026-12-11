@@ -120,23 +120,51 @@ async function askClaude(messages, signal) {
   return text;
 }
 
-async function askGemini(messages, signal) {
-  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(GEMINI_MODEL)}:generateContent`, {
+// Tried in order until one works. Free-tier keys can't use every model, so
+// fall back through cheaper models. Set GEMINI_MODEL to force one.
+const GEMINI_MODELS = [...new Set([GEMINI_MODEL, 'gemini-3.5-flash', 'gemini-2.5-flash', 'gemini-2.0-flash'])];
+
+async function geminiOnce(model, messages, signal, withThinking) {
+  const generationConfig = { maxOutputTokens: MAX_OUTPUT_TOKENS * 2, temperature: 0.3 };
+  if (withThinking) generationConfig.thinkingConfig = { thinkingLevel: 'low' };
+  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
     method: 'POST',
     signal,
-    headers: { 'content-type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY },
+    headers: { 'content-type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY.trim() },
     body: JSON.stringify({
       systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
       contents: messages.map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] })),
-      generationConfig: { maxOutputTokens: MAX_OUTPUT_TOKENS * 2, temperature: 0.3, thinkingConfig: { thinkingLevel: 'low' } },
+      generationConfig,
     }),
   });
-  if (!res.ok) throw new Error(`Gemini ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  if (!res.ok) {
+    let reason = '';
+    try { const e = await res.json(); reason = e.error?.status || ''; reason += e.error?.message ? ': ' + e.error.message : ''; } catch {}
+    const err = new Error(`Gemini ${model} ${res.status} ${reason}`.slice(0, 300));
+    err.status = res.status;
+    throw err;
+  }
   const data = await res.json();
   const parts = data.candidates?.[0]?.content?.parts || [];
   const text = parts.filter(p => p.text && !p.thought).map(p => p.text).join('');
-  if (!text.trim()) throw new Error('Gemini returned no text');
+  if (!text.trim()) throw new Error(`Gemini ${model} returned no text (${data.candidates?.[0]?.finishReason || data.promptFeedback?.blockReason || 'unknown'})`);
   return text;
+}
+
+async function askGemini(messages, signal) {
+  const errors = [];
+  for (const model of GEMINI_MODELS) {
+    for (const withThinking of [true, false]) {
+      try { return await geminiOnce(model, messages, signal, withThinking); }
+      catch (err) {
+        errors.push(err.message);
+        if (err.status === 401 || err.status === 403 || /API key/i.test(err.message)) throw new Error(errors.join(' | ')); // bad key: no point retrying
+        if (err.status === 429) break;                     // this model's quota is used up: try the next model
+        if (err.status !== 400) break;                     // only retry without thinking on 400 (unsupported setting)
+      }
+    }
+  }
+  throw new Error(errors.join(' | '));
 }
 
 function originAllowed(req) {
@@ -161,6 +189,7 @@ export default async (req) => {
   if (process.env.GEMINI_API_KEY) providers.push(['gemini', askGemini]);
   if (!providers.length) return json({ error: 'AI not configured' }, 503);
 
+  const reasons = [];
   for (const [name, call] of providers) {
     try {
       const raw = await withTimeout(signal => call(messages, signal));
@@ -168,7 +197,9 @@ export default async (req) => {
       if (reply) return json({ reply, actions, provider: name });
     } catch (err) {
       console.error(`[chat] ${name} failed:`, err.message);
+      reasons.push(`${name}: ${err.message}`.replace(/AIza[\w-]+/g, '[key]').slice(0, 400));
     }
   }
-  return json({ error: 'AI unavailable' }, 503);
+  // The reason helps you debug from the browser; it never includes your key.
+  return json({ error: 'AI unavailable', reason: reasons.join(' || ') }, 503);
 };
